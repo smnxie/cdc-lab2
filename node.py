@@ -18,6 +18,8 @@ log = []
 delivered_ids = set()
 delivered_counts = {}
 pending = []
+store = {}
+store_counters = {}
 
 
 def send_json(peer, path, payload, timeout=1.0):
@@ -94,6 +96,41 @@ def flush_pending():
         pending[:] = still_pending
 
 
+def clock_leq(a, b):
+    return all(
+        a.get(k, 0) <= b.get(k, 0)
+        for k in set(a) | set(b)
+    )
+
+
+def merge_version(key, version):
+    versions = store.get(key, [])
+
+    if any(clock_leq(version["vc"], v["vc"])
+           for v in versions):
+        return
+
+    store[key] = [
+        v for v in versions
+        if not clock_leq(v["vc"], version["vc"])
+    ] + [version]
+
+
+def replicate_store_to_peer(peer, key, version):
+    payload = {"key": key, "version": version}
+
+    while True:
+        try:
+            status = send_json(
+                peer, "/internal/store", payload
+            )
+            if 200 <= status < 300:
+                return
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+        time.sleep(0.15)
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -114,6 +151,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/log":
             with lock:
                 return self.reply(200, {"messages": list(log)})
+
+        if self.path.startswith("/kv/"):
+            key = self.path[4:]
+            with lock:
+                versions = list(store.get(key, []))
+            return self.reply(200, {"versions": versions})
 
         self.reply(404, {"error": "not implemented"})
 
@@ -169,9 +212,45 @@ class Handler(BaseHTTPRequestHandler):
                         pending.append(msg)
             return self.reply(200, {"ok": True})
 
+        if self.path == "/internal/store":
+            payload = self.body()
+            with lock:
+                merge_version(payload["key"], payload["version"])
+            return self.reply(200, {"ok": True})
+
         self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
+        if self.path.startswith("/kv/"):
+            key = self.path[4:]
+            payload = self.body()
+
+            with lock:
+                context = dict(payload.get("context", {}))
+                counter = max(
+                    store_counters.get(key, 0),
+                    context.get(NODE_ID, 0)
+                ) + 1
+
+                store_counters[key] = counter
+                context[NODE_ID] = counter
+
+                version = {
+                    "value": payload["value"],
+                    "vc": context
+                }
+
+                merge_version(key, version)
+
+            for peer in PEERS:
+                threading.Thread(
+                    target=replicate_store_to_peer,
+                    args=(peer, key, version),
+                    daemon=True
+                ).start()
+
+            return self.reply(200, version)
+
         self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
