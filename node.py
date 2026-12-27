@@ -1,4 +1,6 @@
 import json
+import queue
+import uuid
 import os
 import threading
 import time
@@ -131,6 +133,89 @@ def replicate_store_to_peer(peer, key, version):
         time.sleep(0.15)
 
 
+
+# Part 6: Chandy-Lamport snapshot
+bank_balance = 1000
+bank_received = set()
+snapshots = {}
+bank_peers = {peer.split(":")[0]: peer for peer in PEERS}
+bank_queues = {nid: queue.Queue() for nid in bank_peers}
+
+
+def bank_worker(nid):
+    outbox = bank_queues[nid]
+    while True:
+        msg = outbox.get()
+        while True:
+            try:
+                status = send_json(bank_peers[nid], "/internal/bank", msg)
+                if 200 <= status < 300:
+                    break
+            except (urllib.error.URLError, TimeoutError, OSError):
+                pass
+            time.sleep(0.15)
+        outbox.task_done()
+
+
+def start_snapshot(sid, first_sender=None):
+    # Called with lock held.
+    snapshots[sid] = {
+        "balance": bank_balance,
+        "in_flight": {nid: [] for nid in bank_peers},
+        "closed": {first_sender} if first_sender else set(),
+    }
+    for nid in bank_peers:
+        bank_queues[nid].put({
+            "type": "marker", "id": sid, "from": NODE_ID
+        })
+
+
+def receive_bank(msg):
+    global bank_balance
+    sender = msg["from"]
+    with lock:
+        if msg["type"] == "marker":
+            sid = msg["id"]
+            if sid not in snapshots:
+                start_snapshot(sid, sender)
+            else:
+                snapshots[sid]["closed"].add(sender)
+        elif msg["type"] == "transfer":
+            if msg["id"] in bank_received:
+                return
+            bank_received.add(msg["id"])
+            amount = msg["amount"]
+            bank_balance += amount
+            for record in snapshots.values():
+                if sender not in record["closed"]:
+                    record["in_flight"][sender].append(amount)
+
+
+def transfer_money(target, amount):
+    global bank_balance
+    with lock:
+        bank_balance -= amount
+        bank_queues[target].put({
+            "type": "transfer", "id": uuid.uuid4().hex,
+            "from": NODE_ID, "amount": amount
+        })
+
+
+def snapshot_result(sid):
+    with lock:
+        record = snapshots.get(sid)
+        if record is None:
+            return None
+        return {
+            "done": set(bank_peers) <= record["closed"],
+            "balance": record["balance"],
+            "in_flight": {
+                nid: list(amounts)
+                for nid, amounts in record["in_flight"].items()
+            },
+        }
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -145,6 +230,17 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length) or "{}")
 
     def do_GET(self):
+        if self.path == "/balance":
+            with lock:
+                result = {"balance": bank_balance}
+            return self.reply(200, result)
+
+        if self.path.startswith("/snapshot/"):
+            result = snapshot_result(self.path.split("/", 2)[2])
+            if result is None:
+                return self.reply(404, {"error": "unknown snapshot"})
+            return self.reply(200, result)
+
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
 
@@ -161,6 +257,25 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
+        if self.path == "/transfer":
+            payload = self.body()
+            target = payload["to"]
+            amount = payload["amount"]
+            if target not in bank_peers or amount <= 0:
+                return self.reply(400, {"error": "invalid transfer"})
+            transfer_money(target, amount)
+            return self.reply(200, {"ok": True})
+
+        if self.path == "/snapshot":
+            sid = uuid.uuid4().hex
+            with lock:
+                start_snapshot(sid)
+            return self.reply(200, {"id": sid})
+
+        if self.path == "/internal/bank":
+            receive_bank(self.body())
+            return self.reply(200, {"ok": True})
+
         if self.path == "/say":
             global lamport, seq
             payload = self.body()
@@ -256,5 +371,8 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+
+for nid in bank_peers:
+    threading.Thread(target=bank_worker, args=(nid,), daemon=True).start()
 
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
