@@ -1,10 +1,97 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
 import json
 import os
+import threading
+import time
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = os.environ["PEERS"].split(",")
+
+lock = threading.Lock()
+
+lamport = 0
+vc = {NODE_ID: 0}
+seq = 0
+log = []
+delivered_ids = set()
+delivered_counts = {}
+pending = []
+
+
+def send_json(peer, path, payload, timeout=1.0):
+    url = f"http://{peer}{path}"
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status
+
+
+def replicate_chat_to_peer(peer, msg):
+    while True:
+        try:
+            status = send_json(peer, "/internal/chat", msg, timeout=1.0)
+            if 200 <= status < 300:
+                return
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+        time.sleep(0.15)
+
+
+def can_deliver(msg):
+    seen = msg.get("seen", {})
+    for nid, count in seen.items():
+        if delivered_counts.get(nid, 0) < count:
+            return False
+    return True
+
+
+def deliver_message(msg):
+    global lamport
+    msg_id = msg["id"]
+    if msg_id in delivered_ids:
+        return
+
+    lamport = max(lamport, msg["lamport"]) + 1
+
+    msg_vc = msg["vc"]
+    for nid, val in msg_vc.items():
+        vc[nid] = max(vc.get(nid, 0), val)
+    vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+
+    delivered_ids.add(msg_id)
+    sender = msg["from"]
+    delivered_counts[sender] = delivered_counts.get(sender, 0) + 1
+
+    log.append({
+        "text": msg["text"],
+        "from": sender,
+        "lamport": msg["lamport"],
+        "vc": dict(msg_vc),
+    })
+
+
+def flush_pending():
+    progress = True
+    while progress:
+        progress = False
+        still_pending = []
+        for m in pending:
+            if m["id"] in delivered_ids:
+                progress = True
+                continue
+            if can_deliver(m):
+                deliver_message(m)
+                progress = True
+            else:
+                still_pending.append(m)
+        pending[:] = still_pending
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -17,18 +104,75 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length) or "{}")
 
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+
+        if self.path == "/log":
+            with lock:
+                return self.reply(200, {"messages": list(log)})
+
+        self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        if self.path == "/say":
+            global lamport, seq
+            payload = self.body()
+            text = payload["text"]
+
+            with lock:
+                seq += 1
+                lamport += 1
+                vc[NODE_ID] = vc.get(NODE_ID, 0) + 1
+
+                msg_id = f"{NODE_ID}-{seq}"
+                seen_snapshot = dict(delivered_counts)
+                msg = {
+                    "id": msg_id,
+                    "text": text,
+                    "from": NODE_ID,
+                    "lamport": lamport,
+                    "vc": dict(vc),
+                    "seen": seen_snapshot,
+                }
+
+                delivered_ids.add(msg_id)
+                delivered_counts[NODE_ID] = delivered_counts.get(NODE_ID, 0) + 1
+                log.append({
+                    "text": text,
+                    "from": NODE_ID,
+                    "lamport": msg["lamport"],
+                    "vc": dict(msg["vc"]),
+                })
+
+            for peer in PEERS:
+                threading.Thread(
+                    target=replicate_chat_to_peer,
+                    args=(peer, msg),
+                    daemon=True,
+                ).start()
+
+            return self.reply(200, {"id": msg_id, "lamport": msg["lamport"], "vc": msg["vc"]})
+
+        if self.path == "/internal/chat":
+            msg = self.body()
+            with lock:
+                msg_id = msg["id"]
+                if msg_id not in delivered_ids and all(p["id"] != msg_id for p in pending):
+                    if can_deliver(msg):
+                        deliver_message(msg)
+                        flush_pending()
+                    else:
+                        pending.append(msg)
+            return self.reply(200, {"ok": True})
+
+        self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
         pass
